@@ -2,26 +2,21 @@
 """Run one prompt on an external model through its CLI and print the final answer.
 
 Providers: codex (OpenAI Codex CLI), agy (Google Antigravity CLI), claude (Claude Code).
-Every provider runs in the working directory (--cwd, default: the current
-directory), so it reads that project's AGENTS.md like it would on its own.
-Permissions follow Codex's defaults plus file writes: it may read, search the
-web, run shell commands in the CLI's sandbox, and edit files, without asking;
-each CLI keeps its default tools except subagents, which a Claude Code subagent
-cannot start either (agy can only be asked not to). --read-only takes the file
-writes away again.
+Select the target with --provider. The CLI runs in --cwd or the current directory.
+Choose review or edit (default) with --permission. --read-only selects review.
+Repeat --allow or --deny to set file-read, file-write, shell and subagents.
 
 The prompt comes from --prompt-file, or from stdin when no file is given. Only the
 model's final answer goes to stdout. CLI progress is kept in a log file whose path
 is printed to stderr on failure.
 
 Examples:
-    python xllm.py --provider codex --model astra --effort high --prompt-file q.txt
-    python xllm.py --provider agy --model argon --effort low < q.txt
-    python xllm.py --list codex
+    xllm --provider codex --model astra --effort high --permission review --prompt-file q.txt
+    xllm --provider agy --model argon --effort low < q.txt
+    xllm --list codex
 """
 
 import argparse
-import functools
 import hashlib
 import json
 import os
@@ -32,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from _xllm_permissions import CAPABILITIES, agy_flags, claude_flags, codex_flags, resolve_permissions
 
 DEFAULT_TIMEOUT = 900
 DEFAULT_MAX_CHARS = 20000
@@ -91,17 +88,9 @@ def agy_models():
 CLAUDE_MODELS = [(m, list(EFFORTS)) for m in ("opus", "sonnet", "haiku", "fable")]
 
 
-@functools.lru_cache(maxsize=None)
 def list_models(provider):
     return {"codex": codex_models, "agy": agy_models,
             "claude": lambda: CLAUDE_MODELS}[provider]()
-
-
-def load_tiers():
-    path = os.environ.get("XLLM_TIERS") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "tiers.json")
-    with open(path, encoding="utf-8") as f:
-        return {k: v for k, v in json.load(f).items() if not k.startswith("_")}
 
 
 def match_family(provider, models, name):
@@ -117,55 +106,14 @@ def match_family(provider, models, name):
     return None
 
 
-def fit_effort(provider, model, wanted):
-    """A tier's default effort, adjusted to what the model lists.
-
-    No effort when the model lists none (the CLI rejects --effort then);
-    the nearest listed level when the wanted one is missing.
-    """
-    if not wanted or provider == "claude":
-        return wanted
-    known = dict(list_models(provider)).get(model)
-    if known is None:
-        return wanted
-    if not known:
-        return None
-    if wanted in known:
-        return wanted
-    rank = {e: i for i, e in enumerate(EFFORTS)}
-    usable = [e for e in known if e in rank]
-    if not usable or wanted not in rank:
-        return wanted
-    return min(usable, key=lambda e: abs(rank[e] - rank[wanted]))
-
-
-def resolve_model(provider, name, effort):
-    """Resolve a tier name, short family name, or full id to (model id, effort).
-
-    Tier names (lightest, light, standard, strongest; see tiers.json) map to
-    family keywords, so the newest model of that family is chosen at call time.
-    The tier's effort applies only when no effort was given. Either effort is
-    moved to the nearest level the model lists.
-    """
+def resolve_model(provider, name, exact=False):
+    """Resolve a provider model family or full ID without selecting an effort."""
     if not name:
-        return None, effort
-    tiers = load_tiers()
-    if name.lower() in tiers:
-        tier = dict(tiers[name.lower()])
-        families = tier.get(provider) or []
-        if isinstance(families, dict):        # per-provider effort override
-            tier["effort"] = families.get("effort", tier.get("effort"))
-            families = families.get("families", [])
-        models = [] if provider == "claude" else [m for m, _ in list_models(provider)]
-        if provider != "claude" and not models:
-            raise XllmError(f"cannot list {provider} models, so tier '{name}' cannot be resolved; "
-                            f"check that the {provider} CLI is installed and logged in")
-        for fam in families:
-            mid = match_family(provider, models, fam)
-            if mid:
-                return mid, fit_effort(provider, mid, effort or tier.get("effort"))
-        raise XllmError(f"tier '{name}' has no available {provider} model "
-                        f"(families tried: {', '.join(families) or 'none'})")
+        return None
+    if name.lower() in {"lightest", "light", "standard", "strongest"}:
+        raise XllmError(f"unsupported model '{name}'; run with --list {provider} to choose a model")
+    if exact:
+        return name
     models = [] if provider == "claude" else [m for m, _ in list_models(provider)]
     # With no model list to check against, pass the name through and let the CLI decide.
     mid = match_family(provider, models, name) if models or provider == "claude" else name
@@ -175,25 +123,43 @@ def resolve_model(provider, name, effort):
     if not mid:
         raise XllmError(f"no {provider} model matches '{name}'; "
                         f"run with --list {provider} to see the choices")
-    return mid, fit_effort(provider, mid, effort)
+    return mid
 
 
 # ---------------------------------------------------------------- providers
 
+def codex_mcp_flags(exe, cwd):
+    # An empty mcp_servers table merges with inherited entries. Disable each server by name.
+    try:
+        probe = subprocess.run([exe, "mcp", "list", "--json", "--disable", "apps", "--disable", "plugins"],
+                               cwd=cwd, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise XllmError("Codex MCP permission check timed out; model call cancelled") from None
+    if probe.returncode:
+        raise XllmError("cannot inspect Codex MCP permissions; model call cancelled")
+    try:
+        servers = json.loads(probe.stdout)
+        if not isinstance(servers, list):
+            raise ValueError
+        flags = []
+        for server in servers:
+            name = server["name"]
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError
+            flags.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+        return flags
+    except (ValueError, KeyError, TypeError):
+        raise XllmError("unrecognized Codex MCP configuration; model call cancelled") from None
+
+
 def run_codex(prompt, a, work):
     out_file = os.path.join(work, "answer.txt")
-    # Codex's defaults (no approvals, sandboxed shell, web search on) with the
-    # sandbox widened to write in the project: workspace-write. --read-only
-    # keeps exec's default read-only sandbox.
-    cmd = [find_exe("codex"), "exec",
-           "--sandbox", "read-only" if a.read_only or a.prompt_only else "workspace-write",
-           "--skip-git-repo-check", "--ephemeral", "--color", "never",
-           "-o", out_file,                    # runs in a.cwd (see call)
-           # No subagents, as in a Claude Code subagent.
-           "-c", "features.multi_agent=false"]
+    exe = find_exe("codex")
+    cmd = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", out_file]
     if a.artifact_dir or a.prompt_only:
-        cmd += ["--json"]
+        cmd.append("--json")
     if a.prompt_only:
+        cmd += ["--sandbox", "read-only", "-c", "features.multi_agent=false"]
         cmd += ["--ignore-user-config", "--strict-config",
                 "-c", "project_root_markers=[]", "-c", "project_doc_max_bytes=0",
                 "-c", "mcp_servers={}", "-c", 'web_search="disabled"',
@@ -202,6 +168,8 @@ def run_codex(prompt, a, work):
                 "-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
                 "-c", "features.shell_snapshot=false",
                 "-c", "features.multi_agent_v2=false"]
+    else:
+        cmd += codex_flags(a.policy) + codex_mcp_flags(exe, a.cwd)
     if a.model:
         cmd += ["-m", a.model]
     if a.effort:
@@ -233,12 +201,7 @@ AGY_NO_SUBAGENTS = ("(Do not use define_subagent, invoke_subagent, manage_subage
 
 
 def run_agy(prompt, a, work):
-    cmd = [find_exe("agy"),
-           # Like Codex: shell commands and web reads allowed, inside agy's
-           # sandbox; edits accepted. Read-only: plan mode instead.
-           "--mode", "plan" if a.read_only else "accept-edits", "--sandbox",
-           "--settings", json.dumps({"permissions": {
-               "allow": ["command(*)", "read_url(*)"]}}),
+    cmd = [find_exe("agy"), *agy_flags(a.policy),
            "--input-format", "stream-json", "--output-format", "stream-json",
            f"--print-timeout={a.timeout}s"]
     if a.model:
@@ -246,8 +209,7 @@ def run_agy(prompt, a, work):
     if a.effort:
         cmd += ["--effort", a.effort]
     cmd.append("-p=")                         # prompt comes from stdin below
-    # agy cannot switch its subagent tools off, so it is asked not to use them.
-    content = AGY_NO_SUBAGENTS + "\n\n" + prompt
+    content = prompt if a.policy.subagents else AGY_NO_SUBAGENTS + "\n\n" + prompt
     msg = json.dumps({"event": "user", "message": {"content": content}}, ensure_ascii=False)
     rc, out = call(cmd, (msg + "\n").encode("utf-8"), a, work)
     result = last_event(out, lambda e: e.get("event") == "result")
@@ -259,21 +221,15 @@ def run_agy(prompt, a, work):
 
 
 def run_claude(prompt, a, work):
-    # Like Codex: the default tools, with shell, web and (unless --read-only)
-    # edits pre-approved; anything else that needs approval is denied.
-    # Claude has no default sandbox, so --read-only drops the shell too.
-    # (Plan mode is avoided: it switches the model to a different one.)
-    tools = "Read,Grep,Glob,WebSearch,WebFetch" + (
-        "" if a.read_only else ",Bash,PowerShell,Edit,Write,NotebookEdit")
-    cmd = [find_exe("claude"), "-p", "--permission-mode", "dontAsk",
+    cmd = [find_exe("claude"), "-p",
            "--no-session-persistence",
            "--output-format", "stream-json" if a.prompt_only else "json"]
     if a.prompt_only:
-        cmd += ["--verbose", "--safe-mode", "--restricted", "--strict-mcp-config", "--tools", "",
+        cmd += ["--permission-mode", "dontAsk", "--verbose", "--safe-mode", "--restricted", "--strict-mcp-config", "--tools", "",
                 "--settings", '{"disableAllHooks":true}', "--permission-prompts", "none",
                 "--no-chrome", "--disable-slash-commands"]
     else:
-        cmd += ["--allowedTools", tools, "--disallowedTools", "Task,Agent,Workflow"]
+        cmd += claude_flags(a.policy)
     if a.model:
         cmd += ["--model", a.model]
     if a.effort:
@@ -503,15 +459,25 @@ def run_attempt(prompt, a, work):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Ask an external model through its CLI.")
-    p.add_argument("--provider", choices=sorted(PROVIDERS), default="codex")
-    p.add_argument("--model", help="tier (lightest, light, standard, strongest), a short family "
-                   "name (astra, sol, argon, flash, opus...), or a full model id; "
-                   "omit to use the CLI's own default")
+    p = argparse.ArgumentParser(prog="xllm", description="Ask an external model through its CLI.")
+    # Accept older hosts that pass both arguments. Only --provider selects a target.
+    p.add_argument("--host", choices=sorted(PROVIDERS), help=argparse.SUPPRESS)
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--provider", choices=sorted(PROVIDERS), help="target CLI for this call")
+    target.add_argument("--list", metavar="PROVIDER", choices=sorted(PROVIDERS),
+                        help="list a provider's models and efforts, then exit")
+    p.add_argument("--model", help="provider model family or full ID (default: provider's choice)")
     p.add_argument("--effort", choices=EFFORTS, help="reasoning effort")
-    p.add_argument("--read-only", action="store_true",
-                   help="take file writes away (default: Codex's default permissions "
-                        "plus file writes)")
+    permissions = p.add_mutually_exclusive_group()
+    permissions.add_argument("--permission", choices=("review", "edit"),
+                             help="select the provider's file access mode (default: edit)")
+    permissions.add_argument("--read-only", dest="permission", action="store_const", const="review",
+                             help="alias for --permission review")
+    p.set_defaults(permission="edit")
+    p.add_argument("--allow", action="append", choices=CAPABILITIES, default=[],
+                   help="permit a capability for this call (repeatable)")
+    p.add_argument("--deny", action="append", choices=CAPABILITIES, default=[],
+                   help="require a capability to be blocked (repeatable)")
     p.add_argument("--prompt-only", action="store_true",
                    help="use only the prompt in an empty --cwd (Codex and Claude)")
     p.add_argument("--exact-model", action="store_true",
@@ -525,8 +491,6 @@ def main():
     p.add_argument("--prompt-file", help="read the prompt from this UTF-8 file instead of stdin")
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="seconds")
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
-    p.add_argument("--list", metavar="PROVIDER", choices=sorted(PROVIDERS),
-                   help="list the models and efforts a provider offers, then exit")
     a = p.parse_args()
 
     for s in (sys.stdin, sys.stdout, sys.stderr):
@@ -535,17 +499,15 @@ def main():
 
     try:
         if a.list:
+            if a.allow or a.deny:
+                raise XllmError("--allow and --deny apply to model calls only")
             for mid, efforts in list_models(a.list):
                 print(f"{mid}\t{','.join(efforts)}")
-            print("# tiers:")
-            for t in load_tiers():
-                try:
-                    mid, eff = resolve_model(a.list, t, None)
-                    print(f"#   {t} -> {mid} ({eff})")
-                except XllmError:
-                    print(f"#   {t} -> unavailable on this account")
             return 0
 
+        if a.prompt_only and a.allow:
+            raise XllmError("--prompt-only conflicts with --allow " + ", ".join(a.allow))
+        a.policy = resolve_permissions(a.provider, a.permission, a.allow, a.deny)
         if a.prompt_file:
             with open(a.prompt_file, encoding="utf-8-sig") as f:
                 prompt = f.read()
@@ -565,11 +527,9 @@ def main():
             raise XllmError(f"--cwd is not a directory: {a.cwd}")
         if a.prompt_only and os.listdir(a.cwd):
             raise XllmError("--prompt-only requires an empty --cwd")
-        if a.exact_model:
-            if not a.model or not a.effort:
-                raise XllmError("--exact-model requires --model and --effort")
-        else:
-            a.model, a.effort = resolve_model(a.provider, a.model, a.effort)
+        if a.exact_model and (not a.model or not a.effort):
+            raise XllmError("--exact-model requires --model and --effort")
+        a.model = resolve_model(a.provider, a.model, exact=a.exact_model)
         for option, path in (("--artifact-dir", a.artifact_dir), ("--cancel-file", a.cancel_file)):
             if path and not os.path.isabs(path):
                 raise XllmError(f"{option} requires an absolute path")
@@ -584,7 +544,6 @@ def main():
         else:
             work = tempfile.mkdtemp(prefix="xllm-")
     except (XllmError, OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
-        # ValueError covers bad JSON in tiers.json and a prompt file that is not UTF-8.
         print(f"xllm: {e}", file=sys.stderr)
         return 2
 

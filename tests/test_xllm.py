@@ -1,6 +1,7 @@
 """Offline tests for xllm.py (TESTPLAN.md sections 1 and 2). Run: python -m unittest -v tests/test_xllm.py"""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,10 +11,11 @@ import sys
 import tempfile
 import time
 import unittest
+from argparse import Namespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCRIPTS = os.path.join(HERE, "..", "plugins", "external-llm", "skills", "external-llm", "scripts")
+SCRIPTS = os.path.join(HERE, "..", "plugins", "external-llm", "skills", "xllm", "scripts")
 XLLM = os.path.abspath(os.path.join(SCRIPTS, "xllm.py"))
 sys.path.insert(0, SCRIPTS)
 import xllm  # noqa: E402
@@ -40,55 +42,186 @@ def run(args, stdin=None, env=None, cwd=None):
 
 
 class Resolution(unittest.TestCase):
-    def test_1a_claude_tiers(self):
-        got = [xllm.resolve_model("claude", t, None) for t in ("lightest", "light", "standard", "strongest")]
-        self.assertEqual(got, [("haiku", "low"), ("sonnet", "low"), ("opus", "medium"), ("fable", "high")])
-
-    def test_1b_codex_tiers_and_fallback(self):
+    def test_1a_provider_names(self):
+        self.assertEqual(xllm.resolve_model("claude", "haiku"), "haiku")
         with fake_lists(FAKE):
-            self.assertEqual(xllm.resolve_model("codex", "lightest", None), ("gpt-6-luna", "low"))
-            self.assertEqual(xllm.resolve_model("codex", "light", None), ("gpt-6.1-terra", "low"))
-            self.assertEqual(xllm.resolve_model("codex", "standard", None), ("gpt-6.1-sol", "medium"))
-            self.assertEqual(xllm.resolve_model("codex", "strongest", None), ("gpt-6-astra", "high"))
-        no_astra = {"codex": [m for m in FAKE["codex"] if "astra" not in m[0]]}
-        with fake_lists(no_astra):
-            self.assertEqual(xllm.resolve_model("codex", "strongest", None), ("gpt-6.1-sol", "high"))
+            self.assertEqual(xllm.resolve_model("codex", "sol"), "gpt-6.1-sol")
+            self.assertEqual(xllm.resolve_model("codex", "gpt-6-sol"), "gpt-6-sol")
+            self.assertEqual(xllm.resolve_model("agy", "flash"), "gemini-3.8-flash")
 
-    def test_1c_tier_without_model_list(self):
-        with tempfile.TemporaryDirectory() as empty:
-            r = run(["--provider", "codex", "--model", "lightest"], b"hi", {"CODEX_HOME": empty})
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("cannot list codex models", r.stderr.decode())
+    def test_1b_removed_names_fail_before_discovery(self):
+        with mock.patch.object(xllm, "list_models") as discovery:
+            for provider in xllm.PROVIDERS:
+                for name in ("lightest", "light", "standard", "strongest", "Strongest"):
+                    with self.subTest(provider=provider, name=name), self.assertRaisesRegex(xllm.XllmError, "--list"):
+                        xllm.resolve_model(provider, name)
+            discovery.assert_not_called()
 
-    def test_1d_flash_prefers_exact_family(self):
-        with fake_lists(FAKE):
-            self.assertEqual(xllm.resolve_model("agy", "lightest", None)[0], "gemini-3.8-flash")
-            self.assertEqual(xllm.resolve_model("agy", "flash", None)[0], "gemini-3.8-flash")
+    def test_1c_without_catalog(self):
+        with fake_lists({}):
+            self.assertEqual(xllm.resolve_model("codex", "gpt-6-luna"), "gpt-6-luna")
+            self.assertIsNone(xllm.resolve_model("codex", None))
 
-    def test_1e_agy_strongest_needs_carbon(self):
-        with fake_lists(FAKE):
-            with self.assertRaisesRegex(xllm.XllmError, "carbon"):
-                xllm.resolve_model("agy", "strongest", None)
-        carbon = {"agy": FAKE["agy"] + [("gemini-4-carbon", [])]}
-        with fake_lists(carbon):
-            self.assertEqual(xllm.resolve_model("agy", "strongest", None), ("gemini-4-carbon", None))
+    def test_1d_list_contains_only_provider_models(self):
+        r = run(["--list", "claude"])
+        self.assertEqual(r.returncode, 0)
+        expected = [f"{model}\t{','.join(efforts)}" for model, efforts in xllm.CLAUDE_MODELS]
+        self.assertEqual(r.stdout.decode().splitlines(), expected)
 
     def test_1f_unknown_names(self):
         with fake_lists(FAKE):
             with self.assertRaisesRegex(xllm.XllmError, "--list"):
-                xllm.resolve_model("codex", "nosuch", None)
-            self.assertEqual(xllm.resolve_model("codex", "gpt-9-new", "low"), ("gpt-9-new", "low"))
+                xllm.resolve_model("codex", "nosuch")
+            self.assertEqual(xllm.resolve_model("codex", "gpt-9-new"), "gpt-9-new")
 
-    def test_1g_effort(self):
-        with fake_lists(FAKE):
-            self.assertEqual(xllm.resolve_model("codex", "lightest", "medium"), ("gpt-6-luna", "medium"))
-            self.assertEqual(xllm.resolve_model("codex", "luna", "xhigh"), ("gpt-6-luna", "medium"))
-            self.assertEqual(xllm.resolve_model("agy", "flash-lite", "high"), ("gemini-3.8-flash-lite", None))
+    def test_1g_family_does_not_set_effort(self):
+        for flags, effort in (([], None), (["--effort", "xhigh"], "xhigh")):
+            args = ["xllm", "--provider", "codex", "--model", "luna", *flags]
+            runner = mock.Mock(return_value=(0, "ok", None))
+            with fake_lists(FAKE), mock.patch.dict(xllm.PROVIDERS, {"codex": runner}), \
+                    mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stdout"), \
+                    mock.patch.object(sys, "stdin", io.StringIO("test")):
+                self.assertEqual(xllm.main(), 0)
+                options = runner.call_args.args[1]
+                self.assertEqual((options.model, options.effort), ("gpt-6-luna", effort))
 
     def test_1h_no_substring_match(self):
         with fake_lists(FAKE):
             with self.assertRaises(xllm.XllmError):
-                xllm.resolve_model("codex", "so", None)
+                xllm.resolve_model("codex", "so")
+
+
+class ProviderOptions(unittest.TestCase):
+    def test_provider_arguments(self):
+        for provider, runner in xllm.PROVIDERS.items():
+            for permission in ("review", "edit"):
+                with self.subTest(provider=provider, permission=permission):
+                    policy = xllm.resolve_permissions(provider, permission, [], [])
+                    args = Namespace(model="test-model", effort="high", policy=policy, timeout=90,
+                                     cwd=".", prompt_only=False, artifact_dir=None)
+                    with mock.patch.object(xllm, "find_exe", side_effect=lambda name: name), \
+                            mock.patch.object(xllm, "codex_mcp_flags", return_value=[]), \
+                            mock.patch.object(xllm, "call", return_value=(0, "")) as call, \
+                            mock.patch.object(xllm, "read_text", return_value=""):
+                        runner("test", args, ".")
+                    cmd = call.call_args.args[0]
+                    review = permission == "review"
+                    model_flag = "-m" if provider == "codex" else "--model"
+                    self.assertEqual(cmd[cmd.index(model_flag) + 1], args.model)
+                    if provider == "codex":
+                        self.assertIn('model_reasoning_effort="high"', cmd)
+                        self.assertEqual(cmd[cmd.index("--sandbox") + 1],
+                                         "read-only" if review else "workspace-write")
+                        continue
+                    self.assertEqual(cmd[cmd.index("--effort") + 1], args.effort)
+                    if provider == "agy":
+                        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan" if review else "accept-edits")
+                        rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
+                        self.assertIn("command(*)", rules["deny" if review else "allow"])
+                        if review:
+                            self.assertIn("write_file(*)", rules["deny"])
+                            self.assertNotIn("command(*)", rules["allow"])
+                    else:
+                        allowed = cmd[cmd.index("--allowedTools") + 1].split(",")
+                        self.assertEqual("Write" in allowed, not review)
+                        self.assertEqual("Bash" in allowed, not review)
+                        if review:
+                            self.assertEqual(cmd[cmd.index("--tools") + 1].split(","), allowed)
+                            self.assertIn("mcp__*", cmd[cmd.index("--disallowedTools") + 1])
+
+    def test_cli_routing_and_permissions(self):
+        cases = [
+            (["--provider", "codex"], "codex", "edit"),
+            (["--provider", "claude", "--read-only"], "claude", "review"),
+            (["--provider", "agy", "--permission", "edit"], "agy", "edit"),
+            (["--provider", "codex", "--permission", "review"], "codex", "review"),
+            (["--host", "claude", "--provider", "agy"], "agy", "edit"),
+        ]
+        for flags, provider, permission in cases:
+            runners = {name: mock.Mock(return_value=(0, "ok", None)) for name in xllm.PROVIDERS}
+            with self.subTest(flags=flags), mock.patch.dict(xllm.PROVIDERS, runners), \
+                    mock.patch.object(sys, "argv", ["xllm", *flags]), \
+                    mock.patch.object(sys, "stdout"), mock.patch.object(sys, "stdin", io.StringIO("test")):
+                self.assertEqual(xllm.main(), 0)
+                runners[provider].assert_called_once()
+                self.assertEqual(runners[provider].call_args.args[1].permission, permission)
+
+    def test_preflight_before_prompt_model_lookup_or_dispatch(self):
+        cases = [
+            ("agy", ["--deny", "subagents"], ["subagents"]),
+            ("codex", ["--prompt-only", "--allow", "shell"], ["--prompt-only", "shell"]),
+            ("codex", ["--deny", "file-read"], ["file-read"]),
+            ("agy", ["--deny", "file-read"], ["file-read"]),
+            ("claude", ["--allow", "shell", "--deny", "file-write"], ["shell", "file-write"]),
+            ("claude", ["--allow", "file-write", "--deny", "file-read"], ["file-read", "file-write"]),
+            ("claude", ["--allow", "shell", "--deny", "shell"], ["shell"]),
+            ("codex", ["--permission", "review", "--allow", "file-write"], ["review", "file-write"]),
+            ("codex", ["--allow", "subagents", "--deny", "shell"], ["subagents"]),
+        ]
+        for provider, flags, names in cases:
+            args = ["xllm", "--provider", provider, "--model", "sol",
+                    "--prompt-file", "missing-input.txt", *flags]
+            with self.subTest(args=args), mock.patch.object(sys, "argv", args), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                    mock.patch.object(xllm, "resolve_model") as resolve, \
+                    mock.patch.object(subprocess, "Popen") as process:
+                self.assertEqual(xllm.main(), 2)
+                for name in names:
+                    self.assertIn(name, err.getvalue())
+                resolve.assert_not_called()
+                process.assert_not_called()
+
+    def test_explicit_provider_required(self):
+        for flags in ([], ["--host", "codex"]):
+            r = run(flags, b"hi")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn(b"--provider", r.stderr)
+            self.assertFalse(r.stdout)
+
+    def test_capability_mappings(self):
+        names = xllm.CAPABILITIES
+        policy = xllm.resolve_permissions("claude", "edit", [], names)
+        flags = xllm.claude_flags(policy)
+        self.assertEqual(flags[flags.index("--tools") + 1], "WebSearch,WebFetch")
+        self.assertIn("--safe-mode", flags)
+        self.assertIn("--strict-mcp-config", flags)
+        policy = xllm.resolve_permissions("claude", "edit", [], ["shell"])
+        flags = xllm.claude_flags(policy)
+        tools = flags[flags.index("--tools") + 1].split(",")
+        self.assertEqual(set(tools), {"Read", "Glob", "Grep", "Write", "Edit", "NotebookEdit",
+                                      "WebSearch", "WebFetch"})
+
+        policy = xllm.resolve_permissions("codex", "edit", [], ["shell", "subagents"])
+        flags = xllm.codex_flags(policy)
+        disabled = {flags[i+1] for i, flag in enumerate(flags) if flag == "--disable"}
+        self.assertTrue({"shell_tool", "unified_exec", "multi_agent", "multi_agent_v2"} <= disabled)
+
+        policy = xllm.resolve_permissions("agy", "edit", [], ["file-write", "shell"])
+        flags = xllm.agy_flags(policy)
+        rules = json.loads(flags[flags.index("--settings") + 1])["permissions"]
+        self.assertIn("write_file(*)", rules["deny"])
+        self.assertIn("command(*)", rules["deny"])
+        for provider in xllm.PROVIDERS:
+            policy = xllm.resolve_permissions(provider, "edit", names, [])
+            self.assertTrue(all(vars(policy).values()))
+        flags = xllm.codex_flags(policy)
+        enabled = {flags[i + 1] for i, flag in enumerate(flags) if flag == "--enable"}
+        self.assertEqual(enabled, {"multi_agent", "multi_agent_v2"})
+        flags = xllm.claude_flags(policy)
+        self.assertIn("Agent", flags[flags.index("--tools") + 1].split(","))
+        with mock.patch.object(xllm, "find_exe", return_value="agy"), \
+                mock.patch.object(xllm, "call", return_value=(0, "")) as call:
+            xllm.run_agy("user task", Namespace(policy=policy, timeout=5, model=None, effort=None), ".")
+        self.assertEqual(json.loads(call.call_args.args[1])["message"]["content"], "user task")
+
+    def test_codex_mcp_inherited_servers(self):
+        with mock.patch.object(subprocess, "run", return_value=Namespace(
+                returncode=0, stdout=b'[{"name":"project-files","enabled":true}]')):
+            self.assertEqual(xllm.codex_mcp_flags("codex", "."), ["-c", "mcp_servers.project-files.enabled=false"])
+        for output in (b"{}", b"broken", b'[{"name":"unhandled.name"}]'):
+            with mock.patch.object(subprocess, "run", return_value=Namespace(returncode=0, stdout=output)):
+                with self.assertRaisesRegex(xllm.XllmError, "cancelled"):
+                    xllm.codex_mcp_flags("codex", ".")
 
 
 class ErrorPaths(unittest.TestCase):
@@ -127,11 +260,6 @@ class ErrorPaths(unittest.TestCase):
         r = run(["--provider", "claude", "--cwd", os.path.join(self.tmp, "nope")], b"hi")
         self.assert_clean_exit(r, 2, "--cwd is not a directory")
 
-    def test_2e_broken_tiers(self):
-        bad = self.write("t.json", b"{ not json")
-        r = run(["--provider", "claude", "--model", "lightest"], b"hi", {"XLLM_TIERS": bad})
-        self.assert_clean_exit(r, 2, "xllm:")
-
     def test_2f_cli_missing_no_leftover(self):
         tmpdir = os.path.join(self.tmp, "t")
         os.mkdir(tmpdir)
@@ -142,11 +270,18 @@ class ErrorPaths(unittest.TestCase):
 
     def test_2g_bad_arguments(self):
         self.assertEqual(run(["--provider", "foo"], b"hi").returncode, 2)
-        self.assertEqual(run(["--effort", "ultra"], b"hi").returncode, 2)
+        self.assertEqual(run(["--provider", "codex", "--effort", "ultra"], b"hi").returncode, 2)
+        self.assertEqual(run(["--provider", "codex", "--permission", "unknown"], b"hi").returncode, 2)
+        self.assertEqual(run(["--provider", "codex", "--permission", "edit", "--read-only"], b"hi").returncode, 2)
+        for flag in ("--allow", "--deny"):
+            self.assertEqual(run(["--provider", "claude", flag, "web"], b"hi").returncode, 2)
 
 
 FAKE_CLI = r'''
 import json, os, subprocess, sys, time
+if sys.argv[1:3] == ["mcp", "list"]:
+    print("[]")
+    sys.exit(0)
 mode = os.environ["FAKE_MODE"]
 sys.stdin.read()
 if mode == "hang":

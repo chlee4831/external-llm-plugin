@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "external-llm"
+version = "0.4.0"
+description = "Call Claude, Codex, or Antigravity from the terminal."
+requires-python = ">=3.7"
+
+[project.scripts]
+xllm = "xllm:main"
+
+[tool.setuptools]
+py-modules = ["xllm", "_xllm_permissions"]
+package-dir = { "" = "plugins/external-llm/skills/xllm/scripts" }

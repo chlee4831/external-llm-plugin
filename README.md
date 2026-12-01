@@ -1,6 +1,6 @@
-# external-llm
+# xllm
 
-Ask another AI model (OpenAI Codex, Google Antigravity/Gemini, or Claude) through its CLI from inside Claude Code or Codex. The other model runs in the current project and follows its `AGENTS.md`.
+Call Codex, Claude, or Antigravity (agy) from the terminal or from any of the three hosts with the `xllm` skill.
 
 ```
 .claude-plugin/marketplace.json      Claude Code marketplace
@@ -8,31 +8,46 @@ Ask another AI model (OpenAI Codex, Google Antigravity/Gemini, or Claude) throug
 plugins/external-llm/
   plugin.json                        portable manifest (Agent Plugins 1.0; Codex)
   .codex-plugin/plugin.json          Codex compatibility copy
-  .claude-plugin/plugin.json         Claude Code manifest (points to claude/agents)
-  skills/external-llm/SKILL.md       shared instructions for every host
-  skills/external-llm/scripts/xllm.py    the CLI wrapper
-  skills/external-llm/scripts/tiers.json tier -> model family map
-  claude/agents/external-llm.md      Claude Code subagent (model: haiku)
+  .claude-plugin/plugin.json         Claude Code manifest
+  skills/xllm/SKILL.md               shared instructions for every host
+  skills/xllm/scripts/xllm.py        the CLI wrapper
 ```
+
+## Terminal
+
+- From the repository root, install the command in an active Python environment with `python -m pip install .`.
+- Sign in to the provider CLI and pass a prompt on stdin or in a UTF-8 file.
+
+```sh
+xllm --list codex
+xllm --provider codex --model sol --effort high --permission review --prompt-file question.txt
+```
+
+## Project skill for all three hosts
+
+- Install Python 3 and sign in to the host and provider CLIs you plan to use.
+- Copy the entire `plugins/external-llm/skills/xllm` folder into the target project's `.agents/skills/` for Codex and agy and `.claude/skills/` for Claude Code. The skill includes its own runner.
+- If upgrading a manually copied skill, replace the old `external-llm` skill folder with the new `xllm` folder.
+- Start a new session. Use `$xllm` in Codex or `/xllm` in Claude Code. In any host, you can ask “Use the xllm skill to review my changes with Codex, model sol, high effort, review permission.”
+- Name the target provider on every call. Use `--list <provider>` for model discovery.
 
 ## Models
 
-`--model` takes a tier, a family name, or a full id. A tier resolves at call time to the newest model of its family.
+- Pass a provider model family or full ID with `--model`.
+- Use `--list <provider>` to see model names and reasoning effort levels.
+- Set `--effort` independently or omit it to use the provider's default.
+- Use `--exact-model` with an explicit model ID and effort to skip model discovery.
 
-| Tier | codex | claude | agy | default effort |
-|---|---|---|---|---|
-| `lightest` | luna | haiku | flash | low |
-| `light` | terra | sonnet | hydrogen | low |
-| `standard` | sol | opus | argon | medium |
-| `strongest` | astra (else sol) | fable | carbon | high |
+## Run controls
 
-A tier whose family the account does not offer fails instead of switching models (agy `strongest` needs carbon). To change the map, edit `plugins/external-llm/skills/external-llm/scripts/tiers.json` or point `XLLM_TIERS` at your own copy. `python xllm.py --list <provider>` shows the available models and what each tier resolves to.
+- Use `--prompt-only` with Claude or Codex and an empty `--cwd` for a tool-free call.
+- Use `--artifact-dir` with a new absolute directory to keep the answer, logs, and status. For prompt-only calls, place it outside the empty working directory.
+- Pass an absolute path with `--cancel-file`. Create that file to stop the invocation.
 
-## Install
+## Optional marketplace install for Claude Code and Codex
 
-Requires Python 3 and whichever CLIs you want to call (`codex`, `agy`, `claude`), each already logged in. Each install is registered for your user account on that machine, so it applies to every project.
-
-There are two ways to add the marketplace: from the GitHub repository, or from a local clone.
+- Use a marketplace install to make the skill available across projects on the same machine.
+- Add the marketplace from GitHub or clone this repository first for a local install.
 
 ```bash
 git clone https://github.com/chlee4831/external-llm-plugin.git   # local method only
@@ -43,28 +58,41 @@ git clone https://github.com/chlee4831/external-llm-plugin.git   # local method 
 | Claude Code | `claude plugin marketplace add chlee4831/external-llm-plugin` | `claude plugin marketplace add ./external-llm-plugin` |
 | Codex | `codex plugin marketplace add chlee4831/external-llm-plugin` | `codex plugin marketplace add ./external-llm-plugin` |
 
-Then install the plugin from the marketplace:
+- Install the plugin in the desired host.
 
 ```bash
 claude plugin install external-llm@chlee-plugins
 codex plugin add external-llm@chlee-plugins
 ```
 
-To update: the GitHub method pulls the latest version on `claude plugin marketplace update` / `codex plugin marketplace upgrade`. The local method reads your clone, so `git pull` first. Codex copies the plugin at install time, so run its install command again after either update.
+- In Claude Code, invoke the marketplace-installed skill as `/external-llm:xllm`. [Claude Code skill names](https://code.claude.com/docs/en/skills#choose-where-skills-load)
+- Update the marketplace with `claude plugin marketplace update` or `codex plugin marketplace upgrade`. For a local clone, run `git pull` first.
+- Run the Codex install command again to refresh its cached copy.
 
 ## Tests
 
 `tests/TESTPLAN.md` lists the cases and `tests/RESULTS.md` the latest run. Offline: `python -m unittest tests/test_xllm.py`. Real calls: `bash tests/real_calls.sh <provider>` and `bash tests/host_e2e.sh <case>`.
 
-## Notes
+## Permissions
 
-- Permissions follow Codex's defaults plus file writes, for every provider: the model may read, search the web, run shell commands and edit files, without asking. Each CLI keeps its other default tools, but none may start subagents, as a Claude Code subagent cannot.
+- Use `--permission edit` (default) or `--permission review`. Review forbids file writes. `--read-only` selects review.
+- Repeat `--allow <capability>` or `--deny <capability>` to override individual defaults. An allow permits an action within the host's limits. An unsupported deny or a conflict exits with an error before the model receives the prompt.
+- Edit permits file reads, writes, and shell execution. Review permits reads and retains a read-only shell on Codex. Claude and agy close the shell for review.
+- An explicit file-read denial also closes writes and the shell. An explicit subagent denial also closes the shell to prevent launching another agent CLI. Explicitly allowing a conflicting capability produces an error.
+- Use `--allow subagents` with unrestricted file and shell capabilities. The wrapper rejects delegation with narrower permissions because it cannot verify the child's effective tools.
+- These controls cover model actions in the project. The supplied prompt, CLI authentication, and runtime logs are outside their scope. Web access follows the provider and host settings.
 
-  | Provider | Flags | Not blocked |
-  |---|---|---|
-  | Codex | `--sandbox workspace-write` (writes in the project and temp only; shell has no network), `features.multi_agent=false` | the subagent tools stay listed, but spawning fails |
-  | agy | `--mode accept-edits --sandbox`, `permissions.allow` `command(*)`, `read_url(*)` | subagent tools cannot be switched off; the prompt asks the model not to use them |
-  | Claude | `--permission-mode dontAsk`, `--allowedTools` Read, Grep, Glob, WebSearch, WebFetch, Bash, PowerShell, Edit, Write, NotebookEdit; `--disallowedTools` Task, Agent, Workflow | Claude has no shell sandbox |
+| Capability | Claude | Codex | agy |
+|---|---|---|---|
+| `file-read` | Read, Glob, Grep. Denial also disables project context loading. | Native workspace access. Denial is unsupported because the CLI loads project context. | Native workspace reads. Denial is unsupported because the CLI loads project context. |
+| `file-write` | Edit, Write, NotebookEdit | Workspace-write or read-only sandbox | Accept-edits or plan mode with a `write_file(*)` deny rule |
+| `shell` | Bash and PowerShell | Command tools and unified exec | Session allow or deny rule for `command(*)` |
+| `subagents` | Agent tool, disabled by default | Multi-agent feature switches, disabled by default | Native delegation when allowed. Explicit denial is unsupported. The default prompt asks the model to work alone. |
 
-- `--read-only` removes file edits: Codex `--sandbox read-only` (shell still runs, read-only), agy `--mode plan --sandbox`, Claude without the edit and shell tools. Claude's plan mode is avoided because it switches the model.
-- In a sandboxed host (Codex on Windows), the script must run outside the sandbox. It needs network access and the user's CLI logins, so approve escalation when asked.
+```sh
+xllm --provider claude --model sonnet --effort high --permission review --deny shell --deny subagents --prompt-file question.txt
+```
+
+- The wrapper excludes external MCP tools from the mapped permissions. It inspects Codex's configured servers before running the model and cancels the call if they cannot be identified.
+- Host approval rules still govern the wrapper's network and login access.
+- For unattended agy calls on Windows, allow the exact Python command for that run, including the wrapper path and arguments. Interactive sessions can approve it when prompted. [Antigravity CLI command matching](https://antigravity.google/docs/permissions?tab=cli)
