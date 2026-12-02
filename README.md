@@ -80,13 +80,14 @@ codex plugin add external-llm@chlee-plugins
 - Edit permits file reads, writes, and shell execution. Review permits reads and retains a read-only shell on Codex. Claude and agy close the shell for review.
 - An explicit file-read denial also closes writes and the shell. An explicit subagent denial also closes the shell to prevent launching another agent CLI. Explicitly allowing a conflicting capability produces an error.
 - Use `--allow subagents` with unrestricted file and shell capabilities. The wrapper rejects delegation with narrower permissions because it cannot verify the child's effective tools.
+- Codex keeps the parent thread in its local session history when you allow subagents. Native children use that thread to load context. Other Codex calls are ephemeral.
 - These controls cover model actions in the project. The supplied prompt, CLI authentication, and runtime logs are outside their scope. Web access follows the provider and host settings.
 
 | Capability | Claude | Codex | agy |
 |---|---|---|---|
 | `file-read` | Read, Glob, Grep. Denial also disables project context loading. | Native workspace access. Denial is unsupported because the CLI loads project context. | Native workspace reads. Denial is unsupported because the CLI loads project context. |
 | `file-write` | Edit, Write, NotebookEdit | Workspace-write or read-only sandbox | Accept-edits or plan mode with a `write_file(*)` deny rule |
-| `shell` | Bash and PowerShell | Command tools and unified exec | Session allow or deny rule for `command(*)` |
+| `shell` | Bash and PowerShell | Command tools and unified exec | Sandboxed commands with workspace writes in edit mode, or a `command(*)` deny rule |
 | `subagents` | Agent tool, disabled by default | Multi-agent feature switches, disabled by default | Native delegation when allowed. Explicit denial is unsupported. The default prompt asks the model to work alone. |
 
 ```sh
@@ -95,4 +96,12 @@ xllm --provider claude --model sonnet --effort high --permission review --deny s
 
 - The wrapper excludes external MCP tools from the mapped permissions. It inspects Codex's configured servers before running the model and cancels the call if they cannot be identified.
 - Host approval rules still govern the wrapper's network and login access.
-- For unattended agy calls on Windows, allow the exact Python command for that run, including the wrapper path and arguments. Interactive sessions can approve it when prompted. [Antigravity CLI command matching](https://antigravity.google/docs/permissions?tab=cli)
+- Run the skill where the target CLI can access its login and policy files. A sandboxed agy session can list Claude models without credentials, but inference needs a working login in that session.
+- On Windows, if Codex reports an unavailable provisioning service, check `codex doctor`. On compatible devices, the MXC backend supports both workspace-write and read-only profiles. [Codex Windows sandbox](https://developers.openai.com/codex/windows/)
+
+### Calling from agy
+
+- Use the sandbox when the provider can access its login and policy files there.
+- For a known outside-sandbox dependency, interactive sessions request approval for one exact command before running it. Review the runner path, arguments, working directory, and reason in agy's prompt.
+- For unattended runs, configure a session-scoped grant for the exact command and identify it to the skill. Without that preapproval, the skill reports the command that needs approval and stops. Use the grant type supported by your account and platform. [Antigravity sandbox permissions](https://antigravity.google/docs/sandbox)
+- Keep provider restrictions such as `--permission review --deny shell` in the approved command. A denied launch or a provider error ends the attempt.

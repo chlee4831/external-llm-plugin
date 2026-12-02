@@ -62,3 +62,6 @@ Prompt: "Reply with the single word OK" unless noted.
 | 4e | Claude Code, review without changing files | wrapper receives `--permission review`, verbatim answer |
 
 Host cases use a temporary project with local skill copies.
+
+- Run `python tests/agy_approval.py approved` to check one preapproved headless launch. Verify the exact command, outside-sandbox execution, provider review sandbox, disabled shell tools, and returned answer.
+- Run `python tests/agy_approval.py missing` to check a headless launch without preapproval. Verify that agy reports the command needing approval and leaves the provider unstarted.

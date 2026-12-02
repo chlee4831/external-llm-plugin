@@ -136,7 +136,8 @@ def codex_mcp_flags(exe, cwd):
     except subprocess.TimeoutExpired:
         raise XllmError("Codex MCP permission check timed out; model call cancelled") from None
     if probe.returncode:
-        raise XllmError("cannot inspect Codex MCP permissions; model call cancelled")
+        raise XllmError("cannot inspect Codex MCP permissions in this host session; "
+                        "model call cancelled. The host must be able to load Codex's configuration.")
     try:
         servers = json.loads(probe.stdout)
         if not isinstance(servers, list):
@@ -155,9 +156,10 @@ def codex_mcp_flags(exe, cwd):
 def run_codex(prompt, a, work):
     out_file = os.path.join(work, "answer.txt")
     exe = find_exe("codex")
-    cmd = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "--color", "never", "-o", out_file]
-    if a.artifact_dir or a.prompt_only:
-        cmd.append("--json")
+    cmd = [exe, "exec", "--skip-git-repo-check", "--json", "--color", "never", "-o", out_file]
+    # Native children load the parent rollout when they inherit context.
+    if not a.policy.subagents:
+        cmd.append("--ephemeral")
     if a.prompt_only:
         cmd += ["--sandbox", "read-only", "-c", "features.multi_agent=false"]
         cmd += ["--ignore-user-config", "--strict-config",
@@ -182,9 +184,15 @@ def run_codex(prompt, a, work):
     if result:
         a.result["usage"] = result.get("usage")
         a.result["observed_model"] = result.get("model")
+    if rc == 0 and (not result or any(e.get("type") == "turn.failed" for e in events)):
+        return 1, answer, "Codex did not report a successful turn"
+    if rc == 0:
+        failure = codex_tool_failure(events)
+        if failure:
+            return 1, answer, failure
     if a.prompt_only and rc == 0:
-        if not result or any(e.get("type") in ("error", "turn.failed") for e in events):
-            return 1, answer, "Codex did not report a successful turn"
+        if any(e.get("type") == "error" for e in events):
+            return 1, answer, "Codex reported an error in prompt-only mode"
         items = [e.get("item", {}) for e in events if e.get("type", "").startswith("item.")]
         if any(not isinstance(item, dict) or item.get("type") not in
                ("agent_message", "reasoning", "plan") for item in items):
@@ -196,12 +204,41 @@ def run_codex(prompt, a, work):
     return rc, answer, None
 
 
+def codex_tool_failure(events):
+    """Report unresolved tool infrastructure failures even when inference succeeded."""
+    failures = {}
+    for event in events:
+        if event.get("type") != "item.completed":
+            continue
+        item = event.get("item") or {}
+        kind = item.get("type")
+        status = item.get("status")
+        if kind == "command_execution":
+            key = (kind, item.get("command"))
+            if status == "failed" and item.get("exit_code") == -1:
+                failures[key] = "Codex could not start the requested command"
+            elif status == "completed":
+                failures.pop(key, None)
+        if kind == "file_change":
+            for change in item.get("changes", []):
+                key = (kind, change.get("path"))
+                if status == "failed":
+                    failures[key] = f"Codex could not edit {change.get('path')}"
+                elif status == "completed":
+                    failures.pop(key, None)
+    return next(iter(failures.values()), None)
+
+
 AGY_NO_SUBAGENTS = ("(Do not use define_subagent, invoke_subagent, manage_subagents or "
                     "browser_subagent: do the task yourself.)")
 
 
 def run_agy(prompt, a, work):
-    cmd = [find_exe("agy"), *agy_flags(a.policy),
+    try:
+        flags = agy_flags(a.policy, a.cwd)
+    except ValueError as exc:
+        raise XllmError(str(exc)) from exc
+    cmd = [find_exe("agy"), *flags,
            "--input-format", "stream-json", "--output-format", "stream-json",
            f"--print-timeout={a.timeout}s"]
     if a.model:
@@ -242,7 +279,10 @@ def run_claude(prompt, a, work):
     a.result["usage"] = result.get("usage")
     models = result.get("modelUsage") or {}
     a.result["observed_model"] = next(iter(models)) if isinstance(models, dict) and len(models) == 1 else None
-    err = result.get("subtype") if result.get("is_error") else None
+    err = None
+    if result.get("is_error"):
+        subtype = result.get("subtype")
+        err = subtype if subtype and subtype != "success" else "Claude reported a provider error"
     if a.prompt_only and rc == 0:
         init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), None)
         if not init or init.get("tools") != [] or init.get("mcp_servers") != []:

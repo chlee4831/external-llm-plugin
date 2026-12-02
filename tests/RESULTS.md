@@ -1,5 +1,43 @@
 # Test results
 
+## 2026-12-02 — agy host command approvals on Windows
+
+- With a session grant for the exact command, unattended agy launched the wrapper once outside its AppContainer. Codex received a read-only sandbox with both shell tools disabled. The host returned the wrapper's answer verbatim.
+- Without preapproval, unattended agy reported the exact command requiring approval. The host trace contained no wrapper invocation, and neither the process recorder nor the provider produced a file.
+- After workspace trust, agy displayed its native `Run this command?` dialog for the exact Codex invocation with `--permission review --deny shell`. It offered `Yes, run command` separately from persistent grants. Selecting `No, cancel` produced `User declined the tool call` and left the requested artifact directory absent.
+- The offline suite passed 29 tests and skipped two POSIX-only tests.
+
+## 2026-12-02 — Windows repairs after v0.4.0
+
+- Verified all six provider and permission combinations in fresh projects. Claude, Codex, and agy ran a shell probe that read a random token and wrote it to a file in edit mode. In review mode, each returned the input token and left the output file absent. The retained response hashes matched.
+- The installed Codex elevated backend failed both its sandbox probe and official setup request. On this device, MXC passed workspace-write and read-only checks. The live wrapper tests then passed using the user's MXC setting.
+- With Codex delegation enabled, a fresh parent thread had one recorded child. The child wrote the requested random token, and the parent trace contained no shell commands or file edits.
+- Claude Code → Codex and Codex → Claude each invoked the wrapper once and returned its output verbatim. Sandboxed agy → Codex invoked the wrapper once and returned the MCP preflight error verbatim. The sandbox could not access the provider configuration.
+
+## 2026-12-02 — v0.4.0 isolated live verification on Windows
+
+- Tested release commit `a14d193` with Claude Code 2.1.332, Codex CLI 0.172.0, and agy 1.5.21. Each host used a fresh project and a local copy of the skill. Provider tests ran the installed `xllm` command from a temporary virtual environment against separate project directories.
+- Checked actual arguments, tool events, random file contents, and on-disk changes. All six edit/review runs forwarded the selected model and low effort and returned output matching the retained SHA-256 hash. Two Codex runs exited successfully while reporting that the requested work had failed.
+
+| Host and target | Observed result |
+|---|---|
+| Claude Code → Codex | Cases 4a and 4e passed. One call, requested model and effort, review permission, and exact output. The host also inferred review from a request to keep files unchanged. |
+| Claude Code → agy | Case 4b passed. The unknown model produced an error before inference. The host returned the error verbatim after one call. |
+| Codex → Claude | Case 4c passed. One call with Haiku, low effort, and review permission. The answer matched stdout. |
+| agy → Codex | Case 4d failed the single-call requirement. The first invocation stopped at the MCP permission check. The second returned 64. A separate sandboxed prompt-only call stopped after one attempt because Codex could not read its rules file. |
+| agy → Claude | Model discovery returned the exact CLI listing after one sandboxed call. A separate inference attempt made one sandboxed call, received a Claude login error, and added text to the error. |
+
+| Provider | Capabilities observed |
+|---|---|
+| Claude | Edit mode read a random token, copied it into a new file, and ran a shell probe. Review read the token and left the output file absent. Explicit read and shell denials blocked their respective probes. With subagents enabled, Claude recorded one child spawned and completed. |
+| Codex | Model inference worked. In both edit and review, the command tool failed to start and could not read the token. Edit produced neither file. Review write protection was inconclusive because the tool could not start. Codex Doctor reported incomplete or outdated elevated Windows sandbox provisioning. |
+| agy | The file tool read and copied the token in edit mode. The sandbox ran a shell command and returned the independently computed SHA-256 digest. A shell write was denied in edit mode. Review read the token and its file-write deny rule blocked the write. With subagents enabled, the trace recorded a completed native invocation. |
+
+- Codex rejected an explicit file-read denial. agy rejected explicit file-read and subagent denials. All three preflight cases exited with code 2 even with an empty provider search path and a missing prompt file.
+- With the shell disabled, a separate Codex native edit attempt recorded a failed file change and a Windows sandbox write violation. Review produced no file. Because edit also failed, this comparison could not establish that review alone blocked the write.
+- Explicit shell denial blocked the probes on all three providers. agy recorded its command deny rule. With explicit subagent denial, Claude recorded zero spawned children and Codex returned BLOCKED with no collaboration event.
+- Codex delegation remained unverified with `--allow subagents`. Luna reported that delegation was unavailable. Sol returned the correct arithmetic result, but its only collaboration event was a wait with no recipient and no child state.
+
 ## 0.4.0 — Windows
 
 - The combined offline suite passed 27 tests and skipped two POSIX process-group tests.

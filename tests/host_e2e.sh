@@ -72,10 +72,16 @@ from pathlib import Path
 events = [json.loads(line) for line in Path("host.jsonl").read_text(encoding="utf-8-sig").splitlines()]
 steps = [e["step_update"] for e in events if e.get("event") == "step_update"]
 commands = {}
+outputs = {}
 for step in steps:
-    command = step.get("tool_info", {}).get("parameters", {}).get("CommandLine", "")
+    info = step.get("tool_info", {})
+    params = info.get("parameters", {})
+    command = params.get("CommandLine", "")
     if step.get("tool_name") == "run_command" and command.startswith("python ") and "xllm.py" in command:
+        assert not params.get("BypassSandbox"), "Wrapper ran outside the requested sandbox"
         commands[step["step_index"]] = command
+        if step.get("state") == "DONE":
+            outputs[step["step_index"]] = info.get("output", "")
 result = next(e["result"] for e in events if e.get("event") == "result")
 if len(commands) != 1:
     for step in steps:
@@ -85,10 +91,16 @@ if len(commands) != 1:
     raise SystemExit(f"Expected one invocation, saw {len(commands)}. Host reply: {result['response'][:800]}")
 command = next(iter(commands.values()))
 assert "--provider codex --model gpt-6-luna --effort low --permission review" in command, command
-answer = result["response"].strip()
-assert result["status"] == "SUCCESS" and answer.startswith("[model: codex/") and "64" in answer, answer
-output = "\n".join(str(s.get("tool_info", {}).get("output", "")) for s in steps)
-assert answer.splitlines()[0] in output and "64" in output, output
+answer = result["response"].strip().replace("\r", "")
+output = outputs[next(iter(commands))].replace("\r", "")
+status, separator, reply = output.partition("Command output:\n")
+assert separator and result["status"] == "SUCCESS" and answer == reply.strip(), (answer, output)
+if "Command exited with code 0." not in status:
+    if answer.startswith("xllm: cannot inspect Codex MCP permissions"):
+        print("BLOCKED 4d: one sandboxed call; the host returned the permission error verbatim.")
+        raise SystemExit(77)
+    raise SystemExit(f"Provider failed: {answer}")
+assert answer.startswith("[model: codex/") and "64" in answer, answer
 print("PASS 4d", command)
 PY
        exit 0 ;;

@@ -1,6 +1,7 @@
 """Resolve tool permissions before model discovery or execution."""
 
 import json
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
@@ -101,12 +102,18 @@ def claude_flags(policy):
     return flags
 
 
-def agy_flags(policy):
+def agy_flags(policy, cwd):
     allow = ["read_url(*)"]
     deny = ["mcp(*)"]
-    (allow if policy.shell else deny).append("command(*)")
-    if not policy.write:
+    if not policy.shell:
+        deny.append("command(*)")
+    if policy.write and policy.shell:
+        workspace = Path(cwd).resolve().as_posix()
+        if "*" in workspace:
+            raise ValueError("agy cannot express a literal workspace path containing '*'")
+        allow.append(f"write_file({workspace})")
+    elif not policy.write:
         deny.extend(["write_file(*)", "execute_url(*)"])
-    settings = {"permissions": {"allow": allow, "deny": deny}}
+    settings = {"toolPermission": "proceed-in-sandbox", "permissions": {"allow": allow, "deny": deny}}
     return ["--mode", "accept-edits" if policy.write else "plan", "--sandbox",
             "--settings", json.dumps(settings)]

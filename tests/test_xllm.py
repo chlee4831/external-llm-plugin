@@ -117,7 +117,8 @@ class ProviderOptions(unittest.TestCase):
                     if provider == "agy":
                         self.assertEqual(cmd[cmd.index("--mode") + 1], "plan" if review else "accept-edits")
                         rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
-                        self.assertIn("command(*)", rules["deny" if review else "allow"])
+                        self.assertNotIn("command(*)", rules["allow"])
+                        self.assertEqual("command(*)" in rules["deny"], review)
                         if review:
                             self.assertIn("write_file(*)", rules["deny"])
                             self.assertNotIn("command(*)", rules["allow"])
@@ -197,7 +198,7 @@ class ProviderOptions(unittest.TestCase):
         self.assertTrue({"shell_tool", "unified_exec", "multi_agent", "multi_agent_v2"} <= disabled)
 
         policy = xllm.resolve_permissions("agy", "edit", [], ["file-write", "shell"])
-        flags = xllm.agy_flags(policy)
+        flags = xllm.agy_flags(policy, ".")
         rules = json.loads(flags[flags.index("--settings") + 1])["permissions"]
         self.assertIn("write_file(*)", rules["deny"])
         self.assertIn("command(*)", rules["deny"])
@@ -211,7 +212,11 @@ class ProviderOptions(unittest.TestCase):
         self.assertIn("Agent", flags[flags.index("--tools") + 1].split(","))
         with mock.patch.object(xllm, "find_exe", return_value="agy"), \
                 mock.patch.object(xllm, "call", return_value=(0, "")) as call:
-            xllm.run_agy("user task", Namespace(policy=policy, timeout=5, model=None, effort=None), ".")
+            xllm.run_agy("user task", Namespace(policy=policy, timeout=5, model=None, effort=None, cwd="."), ".")
+        cmd = call.call_args.args[0]
+        rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
+        self.assertIn(f"write_file({Path.cwd().as_posix()})", rules["allow"])
+        self.assertNotIn("write_file(*)", rules["allow"])
         self.assertEqual(json.loads(call.call_args.args[1])["message"]["content"], "user task")
 
     def test_codex_mcp_inherited_servers(self):
@@ -317,6 +322,13 @@ else:
         f.write(answer)
     print("diagnostic", file=sys.stderr)
     if "--json" in sys.argv:
+        if mode in ("launch_failure", "patch_failure", "recovered"):
+            item = {"type": "command_execution", "status": "failed", "command": "test", "exit_code": -1}
+            if mode == "patch_failure":
+                item = {"type": "file_change", "status": "failed", "changes": [{"path": "out.txt"}]}
+            print(json.dumps({"type": "item.completed", "item": item}))
+            if mode == "recovered":
+                print(json.dumps({"type": "item.completed", "item": dict(item, status="completed", exit_code=0)}))
         print(json.dumps({"type": "item.completed", "item": {
             "type": "agent_message", "text": "other" if mode == "mismatch" else answer}}))
         if mode == "tool":
@@ -375,6 +387,23 @@ class FakeCli(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout, b"")
         self.assertIn("half an answer", r.stderr.decode())
+
+    def test_codex_tool_outcomes_with_successful_cli_exit(self):
+        for mode in ("launch_failure", "patch_failure", "incomplete", "recovered"):
+            with self.subTest(mode=mode):
+                r = run(["--provider", "codex"], b"test", dict(self.env, FAKE_MODE=mode))
+                self.assertEqual(r.returncode, 0 if mode == "recovered" else 1, r.stderr)
+                self.assertEqual(bool(r.stdout), mode == "recovered")
+
+    def test_codex_persists_only_delegation_enabled_threads(self):
+        for allow in ([], ["subagents"]):
+            policy = xllm.resolve_permissions("codex", "edit", allow, [])
+            args = Namespace(cwd=".", policy=policy, model=None, effort=None, prompt_only=False)
+            with self.subTest(allow=allow), mock.patch.object(xllm, "find_exe", return_value="codex"), \
+                    mock.patch.object(xllm, "codex_mcp_flags", return_value=[]), \
+                    mock.patch.object(xllm, "call", return_value=(1, "")) as call:
+                xllm.run_codex("test", args, self.bin)
+                self.assertEqual("--ephemeral" in call.call_args.args[0], not allow)
 
     def strict_args(self, answer_path, provider="codex"):
         context = Path(self.bin) / "empty context"
