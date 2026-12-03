@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one prompt on an external model through its CLI and print the final answer.
 
-Providers: codex (OpenAI Codex CLI), agy (Google Antigravity CLI), claude (Claude Code).
+Providers: codex (OpenAI Codex CLI), agy (Google Antigravity CLI), claude (Claude Code), grok (Grok Build).
 Select the target with --provider. The CLI runs in --cwd or the current directory.
 Choose review or edit (default) with --permission. --read-only selects review.
 Repeat --allow or --deny to set file-read, file-write, shell and subagents.
@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 
-from _xllm_permissions import CAPABILITIES, agy_flags, claude_flags, codex_flags, resolve_permissions
+from _xllm_permissions import CAPABILITIES, agy_flags, claude_flags, codex_flags, grok_flags, resolve_permissions
 
 DEFAULT_TIMEOUT = 900
 DEFAULT_MAX_CHARS = 20000
@@ -88,8 +88,23 @@ def agy_models():
 CLAUDE_MODELS = [(m, list(EFFORTS)) for m in ("opus", "sonnet", "haiku", "fable")]
 
 
+def grok_models():
+    try:
+        out = subprocess.run([find_exe("grok"), "models"], stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise XllmError("grok models timed out") from None
+    if out.returncode:
+        raise XllmError("grok models failed: " + out.stderr.decode("utf-8", "replace").strip())
+    _, _, catalog = out.stdout.decode("utf-8", "replace").partition("Available models:")
+    models = re.findall(r"^[ \t]*[-*][ \t]+([\w./-]+)(?=[ \t]|$)", catalog.replace("\r\n", "\n"), re.M)
+    if not models:
+        raise XllmError("no model IDs in grok models output")
+    return [(model, []) for model in models]
+
+
 def list_models(provider):
-    return {"codex": codex_models, "agy": agy_models,
+    return {"codex": codex_models, "agy": agy_models, "grok": grok_models,
             "claude": lambda: CLAUDE_MODELS}[provider]()
 
 
@@ -201,6 +216,8 @@ def run_codex(prompt, a, work):
                       if item.get("type") == "agent_message" and "text" in item), "")
         if not isinstance(final, str) or final.strip() != answer.strip():
             return 1, answer, "Codex final message did not match the answer file"
+    if rc and not result and stderr_contains(work, "failed to initialize in-process app-server client: Operation not permitted"):
+        return rc, answer, "Codex app-server startup was denied by the runtime"
     return rc, answer, None
 
 
@@ -254,6 +271,8 @@ def run_agy(prompt, a, work):
         return rc or 1, "", "no result event in agy output"
     r = result.get("result", {})
     err = None if r.get("status") == "SUCCESS" else (r.get("error") or r.get("status"))
+    if err == "authentication failed or timed out" and stderr_contains(work, "silent auth failed"):
+        err = "agy silent authentication failed in this process"
     return rc, (r.get("response") or "").strip(), err
 
 
@@ -283,6 +302,8 @@ def run_claude(prompt, a, work):
     if result.get("is_error"):
         subtype = result.get("subtype")
         err = subtype if subtype and subtype != "success" else "Claude reported a provider error"
+        if result.get("result") == "Not logged in · Please run /login":
+            err = "Claude reports no login in this process"
     if a.prompt_only and rc == 0:
         init = next((e for e in events if e.get("type") == "system" and e.get("subtype") == "init"), None)
         if not init or init.get("tools") != [] or init.get("mcp_servers") != []:
@@ -293,7 +314,29 @@ def run_claude(prompt, a, work):
     return rc, result.get("result") or "", err
 
 
-PROVIDERS = {"codex": run_codex, "agy": run_agy, "claude": run_claude}
+def run_grok(prompt, a, work):
+    cmd = [find_exe("grok"), "-p", "--no-memory", "--output-format", "stream-json", *grok_flags(a.policy)]
+    if a.model:
+        cmd.extend(["--model", a.model])
+    if a.effort:
+        cmd.extend(["--effort", a.effort])
+    rc, output = call(cmd, prompt.encode("utf-8"), a, work)
+    result = None
+    for event in json_events(output):
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            a.result["observed_model"] = event.get("model")
+        elif event.get("type") == "result":
+            result = event
+    if result is None:
+        return rc or 1, "", "no result in Grok output"
+    a.result["usage"] = result.get("usage")
+    err = None
+    if result.get("subtype") != "success" or result.get("is_error"):
+        err = result.get("error") or f"Grok reported a failed turn ({result.get('subtype')})"
+    return rc, result.get("result") or "", err
+
+
+PROVIDERS = {"grok": run_grok, "codex": run_codex, "agy": run_agy, "claude": run_claude}
 
 
 # ---------------------------------------------------------------- helpers
@@ -439,6 +482,15 @@ def last_event(text, pred):
     return next((e for e in reversed(list(json_events(text))) if pred(e)), None)
 
 
+def stderr_contains(work, message):
+    try:
+        with open(os.path.join(work, "xllm-stderr.log"), "rb") as stream:
+            needle = message.encode("utf-8")
+            return any(needle in line for line in stream)
+    except FileNotFoundError:
+        return False
+
+
 def read_text(path):
     if not os.path.exists(path):
         return ""
@@ -560,7 +612,7 @@ def main():
             raise XllmError("empty prompt")
         if a.timeout <= 0 or a.max_chars <= 0:
             raise XllmError("--timeout and --max-chars must be positive")
-        if a.prompt_only and (a.provider == "agy" or not a.cwd):
+        if a.prompt_only and (a.provider not in ("claude", "codex") or not a.cwd):
             raise XllmError("--prompt-only requires Claude or Codex and an empty --cwd")
         a.cwd = os.path.abspath(a.cwd or os.getcwd())
         if not os.path.isdir(a.cwd):

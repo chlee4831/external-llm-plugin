@@ -57,6 +57,16 @@ class Resolution(unittest.TestCase):
                         xllm.resolve_model(provider, name)
             discovery.assert_not_called()
 
+    def test_grok_catalog(self):
+        output = b"- login notice\r\nAvailable models:\r\n  - default\r\n  * grok-4.7 (default)\r\n"
+        with mock.patch.object(xllm, "find_exe", return_value="grok"), mock.patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=output)
+            self.assertEqual(xllm.grok_models(), [("default", []), ("grok-4.7", [])])
+            self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            run.side_effect = subprocess.TimeoutExpired("grok models", 120)
+            with self.assertRaisesRegex(xllm.XllmError, "timed out"):
+                xllm.grok_models()
+
     def test_1c_without_catalog(self):
         with fake_lists({}):
             self.assertEqual(xllm.resolve_model("codex", "gpt-6-luna"), "gpt-6-luna")
@@ -92,6 +102,21 @@ class Resolution(unittest.TestCase):
 
 
 class ProviderOptions(unittest.TestCase):
+    def test_grok_result_events(self):
+        init = {"type": "system", "subtype": "init", "model": "grok-test"}
+        success = {"type": "result", "subtype": "success", "result": "안녕", "usage": {"output_tokens": 2}}
+        with mock.patch.object(xllm, "find_exe", return_value="grok"):
+            for result, ok in ((success, True), (dict(success, is_error=True), False), ({}, False)):
+                args = Namespace(policy=xllm.resolve_permissions("grok", "review", [], []),
+                                 model=None, effort=None, result={})
+                output = "\n".join(map(json.dumps, (init, result)))
+                with self.subTest(result=result), mock.patch.object(xllm, "call", return_value=(0, output)):
+                    rc, answer, error = xllm.run_grok("hello", args, ".")
+                    self.assertEqual(rc == 0 and error is None, ok)
+                    if ok:
+                        self.assertEqual(answer, "안녕")
+                        self.assertEqual(args.result, {"observed_model": "grok-test", "usage": success["usage"]})
+
     def test_provider_arguments(self):
         for provider, runner in xllm.PROVIDERS.items():
             for permission in ("review", "edit"):
@@ -114,7 +139,16 @@ class ProviderOptions(unittest.TestCase):
                                          "read-only" if review else "workspace-write")
                         continue
                     self.assertEqual(cmd[cmd.index("--effort") + 1], args.effort)
-                    if provider == "agy":
+                    if provider == "grok":
+                        tools = cmd[cmd.index("--tools") + 1].split(",")
+                        self.assertEqual("Write" in tools, not review)
+                        self.assertEqual("Bash" in tools, not review)
+                        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan" if review else "acceptEdits")
+                        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "enabled")
+                        self.assertEqual(cmd[cmd.index("--deny") + 1], "mcp__*")
+                        self.assertIn("--no-subagents", cmd)
+                        self.assertEqual(call.call_args.args[1], b"test")
+                    elif provider == "agy":
                         self.assertEqual(cmd[cmd.index("--mode") + 1], "plan" if review else "accept-edits")
                         rules = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]
                         self.assertNotIn("command(*)", rules["allow"])
@@ -149,6 +183,9 @@ class ProviderOptions(unittest.TestCase):
 
     def test_preflight_before_prompt_model_lookup_or_dispatch(self):
         cases = [
+            ("grok", ["--deny", "file-read"], ["file-read"]),
+            ("grok", ["--permission", "review", "--allow", "shell"], ["shell", "file-write"]),
+            ("grok", ["--allow", "subagents", "--deny", "shell"], ["subagents"]),
             ("agy", ["--deny", "subagents"], ["subagents"]),
             ("codex", ["--prompt-only", "--allow", "shell"], ["--prompt-only", "shell"]),
             ("codex", ["--deny", "file-read"], ["file-read"]),
@@ -230,6 +267,30 @@ class ProviderOptions(unittest.TestCase):
 
 
 class ErrorPaths(unittest.TestCase):
+    def test_provider_startup_diagnostics(self):
+        agy_error = {"event": "result", "result": {"status": "ERROR", "error": "authentication failed or timed out"}}
+        claude_error = {"type": "result", "subtype": "success", "is_error": True,
+                        "result": "Not logged in · Please run /login"}
+        cases = [
+            ("agy", agy_error, "silent auth failed", "agy silent authentication failed in this process"),
+            ("agy", agy_error, "", "authentication failed or timed out"),
+            ("claude", claude_error, "", "Claude reports no login in this process"),
+            ("codex", {}, "failed to initialize in-process app-server client: Operation not permitted",
+             "Codex app-server startup was denied by the runtime"),
+            ("codex", {}, "unrelated permission error", None),
+        ]
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(xllm, "find_exe", side_effect=str), \
+                mock.patch.object(xllm, "codex_mcp_flags", return_value=[]):
+            for provider, event, stderr, expected in cases:
+                args = Namespace(cwd=work, timeout=90, result={}, prompt_only=False, model=None, effort=None,
+                                 policy=xllm.resolve_permissions(provider, "review", [], []))
+                (Path(work) / "xllm-stderr.log").write_text(stderr, encoding="utf-8")
+                with self.subTest(provider=provider, stderr=stderr), \
+                        mock.patch.object(xllm, "call", return_value=(1, json.dumps(event))):
+                    rc, _, reason = xllm.PROVIDERS[provider]("test", args, work)
+                    self.assertEqual((rc, reason), (1, expected))
+
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="xllm-test-")
 

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "external-llm"
 version = "0.4.1"
-description = "Call Claude, Codex, or Antigravity from the terminal."
+description = "Call Claude, Codex, Grok, or Antigravity from the terminal."
 requires-python = ">=3.7"
 
 [project.scripts]

@@ -1,5 +1,31 @@
 # Test results
 
+## 2026-12-03 — paired Grok host controls on macOS arm64
+
+- Claude Opus (high) and Codex GPT-6.2 Astra (high, separately prompted) analyzed the harness. The local tests performed the executions.
+- Each of Claude Haiku, Codex Luna and agy Hydrogen returned HOST_OK when the harness invoked the wrapper directly. In the same fixture, with the same wrapper, arguments and question, the sandboxed Grok host invoked it once. Claude reported no login, Codex reported EPERM at app-server startup, and agy reported silent authentication failure. The agy log also contained denied writes to its log and crash directories. The underlying denied operation for Codex and the credential mechanism for Claude were not identified.
+- In each nested run Grok's final assistant message matched the recorded wrapper error after trimming surrounding whitespace. Each host test returned 77. No nested inference completed. Claude catalog listing through Grok passed the same direct/nested output comparison.
+- The isolated discovery check passed both its untrusted and trusted controls. It verifies registration via grok inspect. It does not exercise signed-in implicit activation.
+- The offline suite passed all 34 tests, including the new provider failure diagnostics.
+
+## 2026-12-03 — after independent Claude Fable review
+
+- Claude Code reported reviewer model `claude-fable-5-2`. The reviewer received the patch and live-test source with tools disabled. Implementation and verification were performed locally.
+- All 33 offline tests passed on macOS arm64 and Debian 13 arm64. All nine live permission cases passed with Grok Build. The Grok host invoked the runner once and returned the Claude model list using the revised skill.
+- A mock CLI emitted the expected success label and exited 1. The real-call harness correctly reported a failure and returned nonzero.
+
+## 2026-12-03 — Linux and Grok skill follow-up
+
+- Debian 13 aarch64, Python 3.13.5, dash: all 32 offline tests passed in a local VM with no host filesystem mounts.
+- Grok Build 2.0.9 project discovery: in isolated trusted project fixtures, `grok inspect --json` registered xllm from each of `.grok/skills`, `.agents/skills` and `.claude/skills` tested separately. The untrusted fixture did not register the project skill. The isolated Grok home had no login for a live prompt without an explicit skill path.
+- With the signed-in host explicitly directed to the project SKILL.md, the approval rule needed the canonical absolute runner path used by the skill. Claude model listing then passed. For inference, the recorder saw one invocation per target with the requested arguments. Claude returned a login error, agy an authentication failure or timeout, and Codex failed at app-server startup inside the host sandbox.
+
+## 2026-12-03 — macOS arm64, Grok Build 2.0.9
+
+- All 32 offline tests passed under dash. All nine cases in `tests/grok_live.py` passed. The review read returned a random file token. Review and explicit write denial left the target absent. Edit with shell denied wrote the expected token.
+- Shell and native delegation each ran when allowed and did not run in their denial probes. The trace included a shell call returning the temporary project path and a native subagent call returning 91. File-read denial exited before artifact creation.
+- A sandboxed Grok host executed the wrapper once per case. Claude model listing succeeded. Claude inference reported a missing login, agy reported an authentication failure or timeout, and Codex failed to initialize its in-process app server with EPERM. These host tests supplied a fixed command and a synthetic prompt. Automatic skill discovery was not verified.
+
 ## 2026-12-02 — agy host command approvals on Windows
 
 - With a session grant for the exact command, unattended agy launched the wrapper once outside its AppContainer. Codex received a read-only sandbox with both shell tools disabled. The host returned the wrapper's answer verbatim.

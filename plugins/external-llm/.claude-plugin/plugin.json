@@ -1,7 +1,7 @@
 {
   "name": "external-llm",
   "version": "0.4.1",
-  "description": "Ask other AI models (Codex, Antigravity/Gemini, Claude) through their CLIs, by model family or full ID. The model may read, search the web, run shell commands and edit files in the project.",
+  "description": "Ask other AI models (Codex, Antigravity/Gemini, Claude, Grok) through their CLIs, by model family or full ID. The model may read, search the web, run shell commands and edit files in the project.",
   "author": {
     "name": "chlee4831"
   }

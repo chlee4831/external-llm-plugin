@@ -117,3 +117,21 @@ def agy_flags(policy, cwd):
     settings = {"toolPermission": "proceed-in-sandbox", "permissions": {"allow": allow, "deny": deny}}
     return ["--mode", "accept-edits" if policy.write else "plan", "--sandbox",
             "--settings", json.dumps(settings)]
+
+
+def grok_flags(policy):
+    tools = ["Read", "Glob", "Grep"]
+    if policy.write:
+        tools.extend(["Edit", "Write"])
+    if policy.shell:
+        tools.append("Bash")
+    if policy.subagents:
+        tools.extend(["Agent", "Task"])
+    flags = ["--sandbox", "enabled",
+           "--permission-mode", "acceptEdits" if policy.write else "plan",
+           "--tools", ",".join(tools), "--deny", "mcp__*"]
+    for tool in tools:
+        flags.extend(["--allow", tool])
+    if not policy.subagents:
+        flags.append("--no-subagents")
+    return flags

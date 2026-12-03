@@ -1,6 +1,6 @@
 # xllm
 
-Call Codex, Claude, or Antigravity (agy) from the terminal or from any of the three hosts with the `xllm` skill.
+Call Codex, Claude, Grok, or Antigravity (agy) from the terminal or from a supported host with the `xllm` skill.
 
 ```
 .claude-plugin/marketplace.json      Claude Code marketplace
@@ -23,10 +23,10 @@ xllm --list codex
 xllm --provider codex --model sol --effort high --permission review --prompt-file question.txt
 ```
 
-## Project skill for all three hosts
+## Project skill installation
 
 - Install Python 3 and sign in to the host and provider CLIs you plan to use.
-- Copy the entire `plugins/external-llm/skills/xllm` folder into the target project's `.agents/skills/` for Codex and agy and `.claude/skills/` for Claude Code. The skill includes its own runner.
+- Copy the entire `plugins/external-llm/skills/xllm` folder into the target project's `.agents/skills/` for Codex and agy, `.grok/skills/` for Grok Build (trusted project), or `.claude/skills/` for Claude Code. The skill includes its own runner.
 - If upgrading a manually copied skill, replace the old `external-llm` skill folder with the new `xllm` folder.
 - Start a new session. Use `$xllm` in Codex or `/xllm` in Claude Code. In any host, you can ask “Use the xllm skill to review my changes with Codex, model sol, high effort, review permission.”
 - Name the target provider on every call. Use `--list <provider>` for model discovery.
@@ -73,11 +73,15 @@ codex plugin add external-llm@chlee-plugins
 
 `tests/TESTPLAN.md` lists the cases and `tests/RESULTS.md` the latest run. Offline: `python -m unittest tests/test_xllm.py`. Real calls: `bash tests/real_calls.sh <provider>` and `bash tests/host_e2e.sh <case>`.
 
+Use `xllm --list grok` to see the models available through Grok Build. Pipe a prompt into `xllm --provider grok` to use its default model. Grok Build lists model IDs without effort levels. Explicit effort values are forwarded to the CLI. Grok supports review and edit modes. Project file-read denial and prompt-only mode are unsupported.
+
+Run `python3 tests/grok_live.py` for the live Grok permission checks. Each case uses a temporary project and consumes model quota. To test a Grok host, run `bash tests/host_e2e.sh grok-list`, `grok-claude`, `grok-codex`, or `grok-agy` (one case per invocation). The host tests compare direct and nested calls in the same fixture. Exit 77 means the direct call succeeded, Grok invoked the wrapper once, and its final message relayed a recognized provider startup or authentication failure. Run `bash tests/host_e2e.sh grok-discovery` to check project skill registration locally without model calls.
+
 ## Permissions
 
 - Use `--permission edit` (default) or `--permission review`. Review forbids file writes. `--read-only` selects review.
 - Repeat `--allow <capability>` or `--deny <capability>` to override individual defaults. An allow permits an action within the host's limits. An unsupported deny or a conflict exits with an error before the model receives the prompt.
-- Edit permits file reads, writes, and shell execution. Review permits reads and retains a read-only shell on Codex. Claude and agy close the shell for review.
+- Edit permits file reads, writes, and shell execution. Review permits reads and retains a read-only shell on Codex. Claude, Grok, and agy close the shell for review.
 - An explicit file-read denial also closes writes and the shell. An explicit subagent denial also closes the shell to prevent launching another agent CLI. Explicitly allowing a conflicting capability produces an error.
 - Use `--allow subagents` with unrestricted file and shell capabilities. The wrapper rejects delegation with narrower permissions because it cannot verify the child's effective tools.
 - Codex keeps the parent thread in its local session history when you allow subagents. Native children use that thread to load context. Other Codex calls are ephemeral.
